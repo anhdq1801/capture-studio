@@ -36,6 +36,9 @@
   },
   "bundle": {
     "active": true,
+    "macOS": {
+      "entitlements": "./Entitlements.plist"
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",

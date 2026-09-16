@@ -55,6 +55,8 @@ export interface DeviceEntry {
 
 export interface CaptureDevices {
   screens: DeviceEntry[];
+  /** Webcams and other video devices that are not screens. */
+  cameras: DeviceEntry[];
   audio: DeviceEntry[];
   ffmpegAvailable: boolean;
 }
@@ -86,6 +88,33 @@ export interface RecordOptions {
   origin?: [number, number];
   /** Physical size of the captured area, before any resolution downscale. */
   captureSize?: [number, number];
+  /** Lay the webcam into a corner of the recording. Leave out to record the screen alone. */
+  camera?: CameraOverlay;
+}
+
+/** Where to show the on-screen camera preview. */
+export interface CameraPreviewRequest {
+  camera: CameraOverlay;
+  /** The area being recorded, `[x, y, w, h]` in logical desktop points. */
+  area: [number, number, number, number];
+  /** The same area in physical pixels. */
+  captureSize: [number, number];
+}
+
+/**
+ * Show the webcam on screen exactly where the recording will composite it, or move it there.
+ * The first call may wait on macOS's camera permission prompt. macOS only; a no-op elsewhere.
+ */
+export const showCameraPreview = (request: CameraPreviewRequest) =>
+  invoke<void>("show_camera_preview", { request });
+export const hideCameraPreview = () => invoke<void>("hide_camera_preview");
+
+export interface CameraOverlay {
+  /** Device name as ffmpeg lists it, from `CaptureDevices.cameras`. */
+  device: string;
+  size: CameraSize;
+  shape: CameraShape;
+  corner: CameraCorner;
 }
 
 /** Output height preset; "source" keeps the display's native resolution. */
@@ -138,7 +167,19 @@ export interface AppSettings {
   followCursor: boolean;
   /** `"editor"` | `"copy"` | `"save"` — what a fresh screenshot does next. */
   afterCapture: AfterCapture;
+  /** Show the webcam in a bubble over recordings. Remembered from the last recording. */
+  camera: boolean;
+  /** The chosen camera's name, as ffmpeg lists it; empty until one has been picked. */
+  cameraDevice: string;
+  cameraSize: CameraSize;
+  cameraShape: CameraShape;
+  cameraCorner: CameraCorner;
 }
+
+export type CameraSize = "s" | "m" | "l";
+export type CameraShape = "circle" | "rounded";
+/** Bottom/top, right/left. */
+export type CameraCorner = "br" | "bl" | "tr" | "tl";
 
 export type AfterCapture = "editor" | "copy" | "save";
 
@@ -357,6 +398,11 @@ export const resumeRecording = () => invoke<void>("resume_recording");
 export interface RecordingState {
   recording: boolean;
   paused: boolean;
+  /**
+   * Whether frames are being kept right now. Trails `paused` by the fraction of a second ffmpeg
+   * takes to act on a pause or resume, and is false until the first frame arrives.
+   */
+  live: boolean;
   /** Recorded milliseconds, which excludes every pause. */
   elapsedMs: number;
 }

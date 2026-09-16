@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  CameraCorner,
+  CameraShape,
+  CameraSize,
   CaptureDevices,
   CodecOption,
   MonitorInfo,
@@ -8,13 +11,15 @@ import {
   AppSettings,
   RecordOptions,
   getAppSettings,
+  hideCameraPreview,
   listCaptureDevices,
   listVideoCodecs,
   setAppSettings,
+  showCameraPreview,
   startRecording,
 } from "../lib/api";
 import { openRegionOverlay } from "../lib/overlay";
-import { isWindows } from "../lib/platform";
+import { isMac, isWindows } from "../lib/platform";
 import { showRegionHint, hideRegionHint } from "../lib/regionhint";
 import { Toggle } from "./Modal";
 import { UiIcon } from "./Icons";
@@ -26,6 +31,24 @@ interface Props {
   onStarted: () => void;
   toast: (t: string, k?: "ok" | "err" | "info") => void;
 }
+
+const CAMERA_SIZES: { id: CameraSize; label: string }[] = [
+  { id: "s", label: "Small" },
+  { id: "m", label: "Medium" },
+  { id: "l", label: "Large" },
+];
+
+const CAMERA_SHAPES: { id: CameraShape; label: string }[] = [
+  { id: "circle", label: "Circle" },
+  { id: "rounded", label: "Rectangle" },
+];
+
+const CAMERA_CORNERS: { id: CameraCorner; label: string }[] = [
+  { id: "br", label: "↘ Bottom right" },
+  { id: "bl", label: "↙ Bottom left" },
+  { id: "tr", label: "↗ Top right" },
+  { id: "tl", label: "↖ Top left" },
+];
 
 export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
   const [devices, setDevices] = useState<CaptureDevices | null>(null);
@@ -39,6 +62,13 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
   const [regionMonitor, setRegionMonitor] = useState<MonitorInfo | null>(null);
   const [follow, setFollow] = useState(false);
   const [area, setArea] = useState<"full" | "window" | "area">("full");
+  // The camera's name as ffmpeg lists it; "" records the screen alone.
+  const [camera, setCamera] = useState("");
+  const [cameraSize, setCameraSize] = useState<CameraSize>("m");
+  const [cameraShape, setCameraShape] = useState<CameraShape>("circle");
+  const [cameraCorner, setCameraCorner] = useState<CameraCorner>("br");
+  const cameraRestored = useRef(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const startedRef = useRef(false);
   const [rec, setRec] = useState<AppSettings | null>(null);
   const [codecs, setCodecs] = useState<CodecOption[]>([]);
@@ -58,10 +88,23 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
       .then((cfg) => {
         setRec(cfg);
         setFollow(cfg.followCursor);
+        setCameraSize(cfg.cameraSize);
+        setCameraShape(cfg.cameraShape);
+        setCameraCorner(cfg.cameraCorner);
       })
       .catch(() => {});
     listVideoCodecs().then(setCodecs).catch(() => setCodecs([]));
   }, [toast]);
+
+  // Someone who recorded with their camera last time expects it again — but only if that camera
+  // is still plugged in. Waits for both the settings and the device list, which arrive separately.
+  useEffect(() => {
+    if (cameraRestored.current || !rec || !devices) return;
+    cameraRestored.current = true;
+    if (rec.camera && devices.cameras.some((c) => c.name === rec.cameraDevice)) {
+      setCamera(rec.cameraDevice);
+    }
+  }, [rec, devices]);
 
   useEffect(() => {
     const un = listen<{ rect: [number, number, number, number]; monitorId: number | null }>(
@@ -83,25 +126,55 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
     };
   }, [monitors]);
 
-  // The outline belongs to this dialog's lifetime unless a recording actually starts, in
-  // which case `onStarted` hands it over to the recording session.
+  // The camera goes on screen the moment one is chosen, exactly where the recording will put it:
+  // the person recording sees their framing and their corner before starting, and keeps seeing
+  // it while they talk. macOS only for now — elsewhere it still goes into the video, unseen.
+  useEffect(() => {
+    if (!isMac) return;
+    if (!camera) {
+      setCameraError(null);
+      hideCameraPreview().catch(() => {});
+      return;
+    }
+    const monitor =
+      (region ? regionMonitor : null) ?? monitors.find((m) => m.isPrimary) ?? monitors[0];
+    if (!monitor) return;
+    const s = monitor.scaleFactor || 1;
+    const [rx, ry, rw, rh] = region ?? [0, 0, monitor.width, monitor.height];
+    showCameraPreview({
+      camera: { device: camera, size: cameraSize, shape: cameraShape, corner: cameraCorner },
+      // The conversion the area outline makes: physical pixels relative to the monitor, to
+      // logical desktop points.
+      area: [monitor.x / s + rx / s, monitor.y / s + ry / s, rw / s, rh / s],
+      captureSize: [rw, rh],
+    })
+      .then(() => setCameraError(null))
+      .catch((e) => setCameraError(String(e)));
+  }, [camera, cameraSize, cameraShape, cameraCorner, region, regionMonitor, monitors]);
+
+  // The outline and the camera preview belong to this dialog's lifetime unless a recording
+  // actually starts, in which case they stay for it and `App` removes them when it ends.
   useEffect(() => {
     return () => {
-      if (!startedRef.current) hideRegionHint().catch(() => {});
+      if (!startedRef.current) {
+        hideRegionHint().catch(() => {});
+        hideCameraPreview().catch(() => {});
+      }
     };
   }, []);
 
   /**
-   * Where video pixel (0,0) sits on the desktop, so cursor samples can be placed in the frame.
+   * Where video pixel (0,0) sits on the desktop, and how big the captured area is.
    *
-   * Mirrors what the two capture backends actually do rather than what would be tidiest:
-   * avfoundation hands over one display and the region is cropped inside it, so the origin is
-   * that display's corner plus the rectangle; gdigrab's `-i desktop` hands over the whole
-   * virtual desktop and takes its offset in desktop coordinates, so the rectangle already *is*
-   * the origin. Getting this wrong does not produce a wrong zoom — the Rust side notices its
-   * samples landing outside the frame and leaves the video alone.
+   * The origin is for zoom-to-cursor, and mirrors what the two capture backends actually do
+   * rather than what would be tidiest: avfoundation hands over one display and the region is
+   * cropped inside it, so the origin is that display's corner plus the rectangle; gdigrab's
+   * `-i desktop` hands over the whole virtual desktop and takes its offset in desktop
+   * coordinates, so the rectangle already *is* the origin. Getting this wrong does not produce a
+   * wrong zoom — the Rust side notices its samples landing outside the frame and leaves the video
+   * alone. The size is also what the camera is scaled against.
    */
-  const zoomGeometry = (): Pick<RecordOptions, "origin" | "captureSize"> => {
+  const captureGeometry = (): Pick<RecordOptions, "origin" | "captureSize"> => {
     if (region) {
       const [rx, ry, rw, rh] = region;
       const base = isWindows
@@ -124,6 +197,9 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
       : {};
   };
 
+  // The zoom pass would sweep the camera's corner out of the picture along with everything else.
+  const zoom = follow && !camera;
+
   const start = async () => {
     setStarting(true);
     try {
@@ -133,15 +209,29 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
         fps,
         captureCursor: cursor,
         region: region ?? undefined,
-        followCursor: follow,
-        ...(follow ? zoomGeometry() : {}),
+        followCursor: zoom,
+        ...captureGeometry(),
+        camera: camera
+          ? { device: camera, size: cameraSize, shape: cameraShape, corner: cameraCorner }
+          : undefined,
       });
       startedRef.current = true;
-      // Remembered on use rather than on toggle: flicking the switch and then cancelling should
+      // Remembered on use rather than on toggle: flicking a switch and then cancelling should
       // not change what the next recording does. Failure is ignored — the recording has already
       // started and is not worth interrupting over a preference.
-      if (rec && rec.followCursor !== follow) {
-        setAppSettings({ ...rec, followCursor: follow }).catch(() => {});
+      if (rec) {
+        const next: AppSettings = {
+          ...rec,
+          followCursor: follow,
+          camera: !!camera,
+          cameraDevice: camera || rec.cameraDevice,
+          cameraSize,
+          cameraShape,
+          cameraCorner,
+        };
+        if (JSON.stringify(next) !== JSON.stringify(rec)) {
+          setAppSettings(next).catch(() => {});
+        }
       }
       toast("Recording started");
       onStarted();
@@ -246,6 +336,67 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
                 </div>
               </div>
 
+              {devices && devices.cameras.length > 0 && (
+                <div className="field">
+                  <label>Camera in the corner</label>
+                  <select value={camera} onChange={(e) => setCamera(e.target.value)}>
+                    <option value="">No camera</option>
+                    {devices.cameras.map((c) => (
+                      <option key={c.index} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  {cameraError && (
+                    <div className="hint warn" style={{ marginTop: 8 }}>
+                      {cameraError}
+                    </div>
+                  )}
+                  {camera && (
+                    <>
+                      <div className="chips" style={{ marginTop: 10 }}>
+                        {CAMERA_CORNERS.map((c) => (
+                          <button
+                            key={c.id}
+                            className={`chip ${cameraCorner === c.id ? "active" : ""}`}
+                            onClick={() => setCameraCorner(c.id)}
+                          >
+                            {c.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="chips" style={{ marginTop: 8 }}>
+                        {CAMERA_SIZES.map((s) => (
+                          <button
+                            key={s.id}
+                            className={`chip ${cameraSize === s.id ? "active" : ""}`}
+                            onClick={() => setCameraSize(s.id)}
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                        {CAMERA_SHAPES.map((s) => (
+                          <button
+                            key={s.id}
+                            className={`chip ${cameraShape === s.id ? "active" : ""}`}
+                            onClick={() => setCameraShape(s.id)}
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  <div className="hint">
+                    {camera
+                      ? isMac
+                        ? "The screen fills the video and your camera sits in this corner. What you see on screen now is exactly where it will be recorded, so you can talk through what you are showing."
+                        : "The screen fills the video and your camera is recorded into this corner, so you can talk through what you are showing."
+                      : "Put yourself in a corner of the screen recording, streamer-style."}
+                  </div>
+                </div>
+              )}
+
               {rec && (
                 <div className="field">
                   <label>Output</label>
@@ -297,9 +448,9 @@ export function RecordModal({ monitors, onClose, onStarted, toast }: Props) {
                 />
               </div>
               <div className="hint" style={{ marginTop: -4 }}>
-                Finds the places you stopped and settled, and eases in on each one. It does not
-                track the pointer continuously — a frame that chases every hand movement is
-                unwatchable. Costs a second encode when the recording ends.
+                {follow && camera
+                  ? "Off while the camera is on — zooming in would push your camera's corner out of the picture."
+                  : "Finds the places you stopped and settled, and eases in on each one. It does not track the pointer continuously — a frame that chases every hand movement is unwatchable. Costs a second encode when the recording ends."}
               </div>
             </>
           )}

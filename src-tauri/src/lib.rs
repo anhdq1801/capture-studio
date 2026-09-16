@@ -1,3 +1,4 @@
+pub mod camera_preview;
 mod capture;
 mod cloud;
 mod library;
@@ -604,6 +605,8 @@ pub fn run() {
             recorder::trim_video,
             recorder::list_video_codecs,
             recorder::ensure_thumbnail,
+            camera_preview::show_camera_preview,
+            camera_preview::hide_camera_preview,
             license::get_license_status,
             license::activate_license,
             license::remove_license,

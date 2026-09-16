@@ -190,6 +190,7 @@ capture-studio/
 | `optimize_image(id, format, quality, maxWidth?, replace)` | optimize.rs | re-encode; `replace` overwrites vs new copy |
 | `check_ffmpeg` / `list_capture_devices` | recorder.rs | ffmpeg presence + screen/audio device lists |
 | `start_recording(opts)` / `stop_recording()` / `is_recording()` | recorder.rs | ffmpeg session |
+| `pause_recording()` / `resume_recording()` / `recording_state()` | recorder.rs | pause without stopping ffmpeg; `live` says when it took effect |
 | `ensure_thumbnail(id)` | recorder.rs | poster frame for a recording, generated on demand |
 | `ocr_available()` / `list_ocr_languages()` | ocr.rs | whether the OS has a recogniser, and its languages |
 | `ocr_region(monitorId?, x,y,w,h)` | ocr.rs | read text off the screen — nothing is saved |
@@ -202,8 +203,20 @@ capture-studio/
 | `upload_item(id)` | cloud.rs | presign → stream PUT to R2 → confirm → sets `MediaItem.cloudUrl` |
 
 ### Recording internals (`recorder.rs`)
-- Spawns `ffmpeg` via `std::process::Command` with **stdin piped**; the child + metadata live in
-  `RecorderState`. **Stop = write `q\n` to stdin** then `wait()`. stderr → `<dir>/last-record.log`.
+- Spawns **one** `ffmpeg` per recording via `std::process::Command` with **stdin and stderr
+  piped**; the child + metadata live in `RecorderState`. **Stop = write `q\n` to stdin** then
+  `wait()`. `watch_stderr` reads stderr: `-debug_ts` packet timestamps feed `InputClock`,
+  `[warning]`/`[error]` lines go to `<dir>/last-record.log`, the rest is dropped.
+- **Pause never stops ffmpeg.** Each stream's chain ends in `metadata@gate` (select mode on a key
+  nothing sets — enabled, it drops every frame) and `setpts@shift`. Pause and resume write
+  `C<filter> -1 <command> <expr>` lines to stdin, with expressions over *input* timestamps so
+  audio and video cut on the same instant however far apart ffmpeg reads the two commands.
+  Learned the hard way: ffmpeg names the filters `metadata@gate`, not `gate`; it reads stdin once
+  per `-stats_period` (set to 0.05 — the 0.5 s default made a resume take two seconds) and at most
+  one command per 100 ms; a command's argument is capped at 255 bytes, so the expressions name only
+  the last two cuts plus a constant. The earlier design (end ffmpeg, respawn, concat) lost each new
+  ffmpeg's start-up time on every resume. Checked with synthetic `lavfi` input only — the terminal
+  here has no Screen Recording permission — so a real paused recording is the test still owed.
 - macOS: `-f avfoundation -capture_cursor {0|1} -framerate N -i "SCREEN:AUDIO|none"` + optional
   `-vf crop=w:h:x:y`. Screen device index comes from `list_capture_devices` (avfoundation list parse).
 - Windows: `-f gdigrab -framerate N [-offset_x -offset_y -video_size WxH] -i desktop` + optional
@@ -238,69 +251,40 @@ mutation. Child components receive callbacks + a `toast()` fn. Images are shown 
 - Start: `RecordModal` calls `startRecording()` then its `onStarted` prop →
   `App.handleRecordStarted()` hides the main window (`getCurrentWindow().hide()`) and opens the
   stop-bar (`openStopBar(Date.now())`, label `"stopbar"`, small/transparent/always-on-top/
-  undecorated/draggable, timestamp passed via `?since=` query param so the bar computes its own
-  elapsed time — no polling needed).
+  undecorated/draggable). The bar polls `recording_state` every 200 ms for the recorded time,
+  `paused` (what was asked for) and `live` (whether frames are kept — false before the first frame
+  and while a pause or resume is taking effect), and disables Pause/Resume until the two agree.
 - Stop: `App.stopActiveRecording()` (triggered by stop-bar's `stop-recording-request` event or by
   ⇧⌘5 while recording) calls `stopRecording()`, closes the stop-bar, re-shows + focuses the main
   window, and reloads the library.
 - This fixes "main window appears in recordings" and makes ⇧⌘5 a true start/stop toggle
   (previously known limitations #1 and #2).
-
-### The region overlay — important (no longer freeze-frame)
-`openRegionOverlay(mode, monitors, pick)` shows **one overlay window per display**, labelled
-`overlay-<monitorId>`, created at startup by `prewarmRegionOverlays` and thereafter **hidden and
-reused** rather than recreated. Monitor id, scale factor and physical origin are baked into each
-window's URL and never change; only `{mode, pick}` varies, broadcast as `overlay-init`.
-
-The window is **transparent** — there is no frozen backdrop and no dim veil, so the crosshair is
-usable on the first frame with nothing to wait for. A 1%-opaque fill is all that makes it
-hit-test pointer events. `grab_screen` still exists but the overlay no longer uses it.
-
-Things in this file that look removable and are not:
-- **`acceptFirstMouse: true`** — a capture started from the tray runs while another app is
-  frontmost, and macOS otherwise swallows the activating click. Without it every tray and
-  hotkey capture loses the press that starts the drag and reports `no-gesture`.
-- **`setPointerCapture` in a `try`** — the windows are reused, so a gesture interrupted by the
-  window hiding can leave stale capture for a dead pointer; the throw would abort the handler
-  and silently break dragging for the rest of the session.
-- **`up` measures from the event, never from `sel`** — `sel` is written by pointermove, whose
-  re-render React may defer, so a fast drag read `{w:0,h:0}` and cancelled itself.
-- **`visibleOnAllWorkspaces` and not `fullscreen`** — native fullscreen gives the window its own
-  Space and animates a desktop switch to it.
-
-Per mode, on pointerup: **shot** → `capture_region`/`capture_window`, emits `captured`;
-**multishot** → collects (§13); **record** → `region-selected`; **text** → `text-region-selected`;
-**scroll** → `scroll-region-selected`. `overlay-dismiss` hides every overlay;
-`overlay-cancelled` additionally means the main window should come back.
-
-### Annotation editor (`AnnotationEditor.tsx`) — opens automatically right after every capture
-- **Shottr-style: the toolbar opens immediately after any screenshot** (full monitor, delayed, or
-  drag-region), not just via a manual "Annotate" click. `App.tsx`'s `openEditorForCapture(item)` is
-  the single entry point: it force-shows + focuses the main window (even if it was hidden in the
-  tray when the capture was triggered) and sets `annotateTarget`. `captureFull` calls it directly
-  with the `MediaItem` `capture_monitor` returns; the region overlay calls it indirectly by
-  emitting the item on `"captured"` (see above). Recording, file-import, and clipboard-import do
-  **not** auto-open the editor — only fresh screenshots do.
-- Loads the image via `fs.readFile` → `Blob` → **`createImageBitmap`** (NOT the asset URL) so the
-  canvas stays **untainted** and `toDataURL()` works for save/copy. `createImageBitmap` rather than
-  `new Image()` on purpose: it rejects on failure (an `img.onload` with no `onerror` left a blank
-  canvas and said nothing), and its `close()` releases the decoded pixels when the editor closes.
-- **Redraws on `visibilitychange`/`focus`/`pageshow` and on the frame after load.** Every capture
-  hides and re-shows the main window; a first paint landing while the webview is still off-screen
-  is discarded by the compositor, leaving a correctly sized but empty canvas. Do not "simplify"
-  this back to a single paint.
-- Canvas is at natural pixel size; pointer coords mapped via `getBoundingClientRect` ratio (so zoom
-  is automatically correct). Shapes stored in a `Shape[]` union; `drawShape()` re-renders all each frame.
-- Toolbar also has a **Cloud upload button** (`upload()`): saves the current annotated canvas first
-  (so the cloud copy matches what's on screen), then `uploadItem()`. If not subscribed, routes to
-  `onNeedSubscription` (same Settings/AccountModal flow as `DetailModal`'s upload button) instead
-  of attempting the upload.
-- Tools: select, arrow, line, rect, ellipse, pen, highlight, text, **counter** (auto-incrementing
-  numbered circles), **blur** (pixelate a region by down/up-scaling the base image).
-- Toolbar readout: hex of active color, image size, live zoom %. Actions: undo, clear, copy
-  (`set_clipboard_png`), save (`save_annotated`), close.
-
----
+- Camera: picked in `RecordModal` from the cameras ffmpeg lists (avfoundation lists cameras among
+  its video devices; `parse_avf_devices` keeps them out of the Screen list). ffmpeg opens it as a
+  second input and `camera_graph` composites it into a corner — mirrored, masked to a circle or
+  rounded rectangle with a white ring, masks drawn once as single generated frames — ahead of the
+  pause gate. On macOS every avfoundation input is stamped with the host clock, so `-copyts` plus
+  `-avoid_negative_ts make_zero` keeps the face on the voice; without it each input would start at
+  zero on its own. `probe_camera_mode` asks for an impossible 1x1 mode so ffmpeg lists the real
+  ones. Zoom-to-cursor is off while the camera is on: its re-encode would zoom the corner away.
+  An earlier version showed the camera as a floating WKWebView bubble captured along with the
+  screen; in the signed build it never reached a permission prompt, and it was dropped. macOS
+  needs `NSCameraUsageDescription` (`src-tauri/Info.plist`) and `com.apple.security.device.camera`
+  (`src-tauri/Entitlements.plist`) for the app ffmpeg's camera access is attributed to. Windows:
+  camera and microphone share one dshow input; untested.
+  **On-screen preview (macOS):** `camera_preview.rs` opens a borderless, click-through,
+  status-level `NSWindow` holding an `AVCaptureVideoPreviewLayer`, positioned by `preview_frame`
+  from the very same `camera_layout` the composite uses, 2 encoded pixels inside the composite's
+  ring. The screen capture records the preview too, but the composite covers it exactly. It asks
+  for camera access itself (`requestAccessForMediaType`), so the app's own prompt appears. The
+  first attempt used a WKWebView bubble with `getUserMedia`; WebKit found the camera and then
+  rejected even `{video: true}` with `OverconstrainedError` without asking for permission.
+  `cargo run --example camera_preview` exercises the native path from a terminal.
+  **A suspended camera** (`AVCaptureDevice.isSuspended` — the built-in camera with the MacBook lid
+  closed) opens fine and never delivers a frame; ffmpeg then waits for its first frame forever.
+  `camera_suspended` is checked before the preview and before recording. `finish_or_kill` bounds
+  Stop's wait for the same reason: it waits while the file grows, and kills after 10 s of no
+  growth. Still open: closing the lid *during* a recording stalls the overlay's frame sync.
 
 ## 7. Permissions / capabilities
 

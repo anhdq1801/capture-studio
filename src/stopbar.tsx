@@ -1,35 +1,40 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { pauseRecording, resumeRecording, recordingState } from "./lib/api";
 
-const params = new URLSearchParams(window.location.search);
-const since = Number(params.get("since")) || Date.now();
-
 function StopBar() {
-  const [seconds, setSeconds] = useState(() => Math.floor((Date.now() - since) / 1000));
+  const [seconds, setSeconds] = useState(0);
   const [stopping, setStopping] = useState(false);
+  // What was asked for, and what the recorder is actually doing. They disagree before the first
+  // frame arrives and for the fraction of a second ffmpeg takes to act on a pause or resume.
   const [paused, setPaused] = useState(false);
+  const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
+  const everLive = useRef(false);
 
-  // Polled rather than counted locally: once a pause has happened the wall clock and the
-  // recorded length are different numbers, and the recorder is the one that knows which is
-  // which. Half a second of drift on a timer nobody is reading to the frame is not worth a
-  // second source of truth that can disagree with the file.
+  // Polled rather than counted locally: frames start being kept neither when Start nor when
+  // Resume was pressed but a moment later, and only the recorder knows when.
   useEffect(() => {
-    const t = window.setInterval(async () => {
+    const poll = async () => {
       try {
         const s = await recordingState();
         if (!s.recording) return;
         setSeconds(Math.floor(s.elapsedMs / 1000));
         setPaused(s.paused);
+        setLive(s.live);
+        if (s.live) everLive.current = true;
       } catch {
         /* A stop already in flight; the window is about to close anyway. */
       }
-    }, 500);
+    };
+    poll();
+    const t = window.setInterval(poll, 200);
     return () => window.clearInterval(t);
   }, []);
+
+  const settling = paused === live;
 
   const stop = async () => {
     if (stopping) return;
@@ -40,7 +45,7 @@ function StopBar() {
   // Invoked straight from here rather than routed through the main window like stop is: the
   // app's own state does not change on a pause, so there is nothing for it to hear about.
   const togglePause = async () => {
-    if (busy || stopping) return;
+    if (busy || stopping || settling) return;
     setBusy(true);
     try {
       if (paused) {
@@ -58,6 +63,16 @@ function StopBar() {
   };
 
   const mmss = `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
+  const pauseLabel = !settling
+    ? paused
+      ? "▶ Resume"
+      : "⏸ Pause"
+    : paused
+      ? "Pausing…"
+      : everLive.current
+        ? "Resuming…"
+        : "Starting…";
+  const pauseDisabled = busy || stopping || settling;
 
   return (
     <div
@@ -88,11 +103,11 @@ function StopBar() {
             width: 9,
             height: 9,
             borderRadius: "50%",
-            // The pulse is what says "this is running". Holding it still while paused is the
-            // clearest signal the bar can give that nothing is being recorded right now.
-            background: paused ? "#8a8a90" : "#ff4d4f",
+            // The pulse means frames are being kept at this moment — not that Pause was not
+            // pressed. Between the two it holds still, because nothing is being recorded yet.
+            background: live ? "#ff4d4f" : "#8a8a90",
             boxShadow: "0 0 0 0 rgba(255,77,79,0.6)",
-            animation: paused ? "none" : "pulse 1.4s ease-in-out infinite",
+            animation: live ? "pulse 1.4s ease-in-out infinite" : "none",
           }}
         />
         <span
@@ -100,7 +115,7 @@ function StopBar() {
             fontSize: 15,
             fontWeight: 600,
             fontVariantNumeric: "tabular-nums",
-            color: paused ? "#a0a0a6" : "#fff",
+            color: live ? "#fff" : "#a0a0a6",
           }}
         >
           {mmss}
@@ -109,7 +124,7 @@ function StopBar() {
       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
         <button
           onClick={togglePause}
-          disabled={busy || stopping}
+          disabled={pauseDisabled}
           title={paused ? "Resume recording" : "Pause recording"}
           style={{
             border: "1px solid rgba(255,255,255,0.16)",
@@ -119,11 +134,12 @@ function StopBar() {
             fontSize: 12.5,
             fontWeight: 600,
             padding: "6px 10px",
-            cursor: busy || stopping ? "default" : "pointer",
-            opacity: busy || stopping ? 0.5 : 1,
+            minWidth: 84,
+            cursor: pauseDisabled ? "default" : "pointer",
+            opacity: pauseDisabled ? 0.5 : 1,
           }}
         >
-          {paused ? "▶ Resume" : "⏸ Pause"}
+          {pauseLabel}
         </button>
         <button
           onClick={stop}

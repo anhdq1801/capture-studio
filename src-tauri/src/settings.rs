@@ -85,6 +85,11 @@ impl Default for AppSettings {
             multi_region_save: String::new(),
             follow_cursor: false,
             after_capture: "editor".into(),
+            camera: false,
+            camera_device: String::new(),
+            camera_size: "m".into(),
+            camera_shape: "circle".into(),
+            camera_corner: "br".into(),
         }
     }
 }

@@ -65,13 +65,49 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # not a new toolchain.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData", "NSValue", "NSGeometry", "NSError", "NSLocale"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData", "NSValue", "NSGeometry", "NSError", "NSLocale", "NSEnumerator", "NSDate", "NSRunLoop"] }
 objc2-vision = { version = "0.3", features = [
     "VNRequest",
     "VNRequestHandler",
     "VNObservation",
     "VNRecognizeTextRequest",
     "VNTypes",
+] }
+
+# The camera preview (camera_preview.rs): a native window showing the webcam where the recording
+# composites it. Same crate family and versions Tauri already pulls in, so nothing new to build
+# beyond the features.
+block2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-quartz-core",
+    "AVAnimation",
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoPreviewLayer",
+    "AVMediaFormat",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSApplication",
+    "NSColor",
+    "NSGraphics",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "CALayer",
 ] }
 
 # Only the namespaces ocr.rs touches. The `windows` crate is generated per feature, so an

@@ -92,6 +92,9 @@ pub struct OptimizeResult {
 pub struct RecordingState {
     pub recording: bool,
     pub paused: bool,
+    /// Whether frames are being kept at this moment. Trails `paused` by the fraction of a second
+    /// ffmpeg takes to act on a pause or resume, and is false until the first frame arrives.
+    pub live: bool,
     /// Recorded milliseconds, which excludes every pause.
     pub elapsed_ms: u64,
 }
@@ -100,6 +103,8 @@ pub struct RecordingState {
 #[serde(rename_all = "camelCase")]
 pub struct CaptureDevices {
     pub screens: Vec<DeviceEntry>,
+    /// Webcams and other video devices that are not screens.
+    pub cameras: Vec<DeviceEntry>,
     pub audio: Vec<DeviceEntry>,
     pub ffmpeg_available: bool,
 }
@@ -140,6 +145,35 @@ pub struct RecordOptions {
     /// Physical size of the captured area before any resolution downscale, so the samples can
     /// be scaled to the encoded frame.
     pub capture_size: Option<[u32; 2]>,
+    /// Lay the webcam into a corner of the recording. None records the screen alone.
+    pub camera: Option<CameraOverlay>,
+}
+
+/// Where to show the camera preview: see `camera_preview`.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPreviewRequest {
+    pub camera: CameraOverlay,
+    /// The area being recorded as `[x, y, w, h]` in logical desktop points, top-left origin — the
+    /// units windows are placed in.
+    pub area: [f64; 4],
+    /// The same area in physical pixels, which is what the recording's frame size follows.
+    pub capture_size: [u32; 2],
+}
+
+/// The webcam in a corner of a screen recording.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraOverlay {
+    /// Device name as ffmpeg lists it. A name rather than an index, because indexes shift whenever
+    /// a camera — or a phone — comes or goes.
+    pub device: String,
+    /// `"s"` | `"m"` | `"l"`
+    pub size: String,
+    /// `"circle"` | `"rounded"`
+    pub shape: String,
+    /// `"br"` | `"bl"` | `"tr"` | `"tl"`
+    pub corner: String,
 }
 
 /// One image queued in the batch optimiser.
@@ -215,6 +249,22 @@ pub struct AppSettings {
     /// files the user has already shared, linked or opened elsewhere.
     #[serde(default = "default_image_format")]
     pub image_format: String,
+    /// Show the webcam in a bubble over recordings, streamer-style. Remembered from the last
+    /// recording, like `follow_cursor`.
+    #[serde(default)]
+    pub camera: bool,
+    /// The chosen camera's name, as ffmpeg lists it; empty until one has been picked.
+    #[serde(default)]
+    pub camera_device: String,
+    /// `"s"` | `"m"` | `"l"`
+    #[serde(default = "default_camera_size")]
+    pub camera_size: String,
+    /// `"circle"` | `"rounded"`
+    #[serde(default = "default_camera_shape")]
+    pub camera_shape: String,
+    /// `"br"` | `"bl"` | `"tr"` | `"tl"`
+    #[serde(default = "default_camera_corner")]
+    pub camera_corner: String,
 }
 
 /// Opening the editor stays the default: it is the only option that leaves every other one a
@@ -232,6 +282,20 @@ fn default_ocr_languages() -> Vec<String> {
 /// an upload limit, as a deliberate trade rather than a silent one.
 fn default_image_format() -> String {
     "png".into()
+}
+
+fn default_camera_size() -> String {
+    "m".into()
+}
+
+fn default_camera_shape() -> String {
+    "circle".into()
+}
+
+/// Bottom right, where a streamer's camera usually sits and where it covers the least: menus,
+/// tabs and toolbars live along the top and left.
+fn default_camera_corner() -> String {
+    "br".into()
 }
 
 /// One recognised line of text.

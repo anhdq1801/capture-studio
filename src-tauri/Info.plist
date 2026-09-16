@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the app's Info.plist by Tauri. Without it macOS refuses camera access
+	     outright, with no prompt, and the webcam bubble stays empty. -->
+	<key>NSCameraUsageDescription</key>
+	<string>Capture Studio shows your camera in a small bubble over screen recordings.</string>
+</dict>
+</plist>

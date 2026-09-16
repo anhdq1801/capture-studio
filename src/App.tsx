@@ -16,6 +16,7 @@ import {
   importFile,
   importFromClipboard,
   stopRecording,
+  hideCameraPreview,
   getAccountStatus,
   checkFfmpeg,
   screenPermissionGranted,
@@ -596,8 +597,9 @@ export default function App() {
     } finally {
       setRecording(false);
       await closeStopBar();
-      // The area outline belongs to the recording that just ended.
+      // The area outline and the camera preview belong to the recording that just ended.
       await hideRegionHint().catch(() => {});
+      await hideCameraPreview().catch(() => {});
       const win = getCurrentWindow();
       await win.show();
       await win.setFocus();
