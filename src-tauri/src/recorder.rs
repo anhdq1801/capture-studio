@@ -541,7 +541,16 @@ fn rounded_mask(radius: u32) -> String {
 /// The graph ends in the pause gate and the `[v]` label to map. The corner is baked into the file
 /// rather than being a window captured along with the screen: nothing can cover it, drag it out of
 /// the recorded area or leave it off another app's full-screen space.
-fn camera_graph(screen: &[String], camera: usize, cam: &CameraOverlay, frame_h: u32) -> String {
+/// `source` is where the screen picture comes from, already carrying whatever separator the rest
+/// of the chain needs after it: a pad label such as `[0:v]` for a demuxer, or a source filter
+/// ending in a comma for ddagrab, which has no input pad of its own.
+fn camera_graph(
+    source: &str,
+    screen: &[String],
+    camera: usize,
+    cam: &CameraOverlay,
+    frame_h: u32,
+) -> String {
     let CameraLayout { w, h, radius, border: b, margin: m } = camera_layout(cam, frame_h);
     let crop = if cam.shape == "rounded" {
         "crop='min(iw,ih*4/3)':'min(ih,iw*3/4)'"
@@ -556,7 +565,7 @@ fn camera_graph(screen: &[String], camera: usize, cam: &CameraOverlay, frame_h: 
     };
     let screen_chain = if screen.is_empty() { "null".to_string() } else { screen.join(",") };
     [
-        format!("[0:v]{screen_chain}[screen]"),
+        format!("{source}{screen_chain}[screen]"),
         // Mirrored, as every video call shows you to yourself; pointing at something on the right
         // of the screen then points right in the corner too.
         format!("[{camera}:v]{crop},scale={w}:{h},hflip,format=yuva420p[camera]"),
@@ -636,6 +645,57 @@ fn probe_duration(path: &Path) -> Option<f64> {
 // on the same instant however far apart ffmpeg gets round to the two commands. That needs an
 // instant the capture has not reached yet: `InputClock` says where it is, `command_lead` how far
 // ahead to aim.
+
+/// The screen source for a Windows recording, as the head of a filter chain.
+///
+/// gdigrab goes through GDI and cannot keep up with a large display: measured on a 2880x1800
+/// laptop it managed 20 fps of the 30 asked for, and 15 with a camera and microphone alongside —
+/// recordings came out as slideshows. ddagrab is the Desktop Duplication API, which is what
+/// Windows itself offers for this, and reached 29 fps on the same machine under the same load.
+///
+/// Only when the desktop is a single display. gdigrab's `-i desktop` hands over every monitor as
+/// one picture; ddagrab hands over one output, and the offsets a region carries are the virtual
+/// desktop's, not that output's. Rather than guess at the mapping, a second monitor keeps the old
+/// path, which is slow but right.
+#[cfg(target_os = "windows")]
+fn screen_source(fps: u32, cursor: bool, region: Option<[i32; 4]>) -> Option<String> {
+    if !ddagrab_works() || xcap::Monitor::all().map(|m| m.len()).unwrap_or(0) != 1 {
+        return None;
+    }
+    let mut src = format!(
+        "ddagrab=framerate={fps}:draw_mouse={}",
+        if cursor { 1 } else { 0 }
+    );
+    if let Some([x, y, w, h]) = region {
+        src.push_str(&format!(":video_size={w}x{h}:offset_x={x}:offset_y={y}"));
+    }
+    // The frames arrive on the GPU; everything downstream is a CPU filter.
+    src.push_str(",hwdownload,format=bgra,");
+    Some(src)
+}
+
+/// Whether this machine can capture through the Desktop Duplication API at all.
+///
+/// It needs D3D11, which a remote desktop session or a machine with no usable adapter may not
+/// give, and asking costs a process — so it is asked once. One frame to null is enough: a
+/// failure to open the device shows up there just as it would in a recording.
+#[cfg(target_os = "windows")]
+fn ddagrab_works() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(["-init_hw_device", "d3d11va"])
+            .args(["-filter_complex", "ddagrab=framerate=5,hwdownload,format=bgra"])
+            .args(["-frames:v", "1", "-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
 
 /// Ends the video chain. ffmpeg names these filters `metadata@gate` and `setpts@shift` — the type
 /// is part of the name — and a command has to use the whole thing.
@@ -770,36 +830,52 @@ fn file_time(t: f64, first: f64, cuts: &[Cut]) -> f64 {
     (recorded_time(t, cuts) - recorded_time(first, cuts)).max(0.0)
 }
 
-/// Stream and timestamp of a packet leaving the demuxer, from a `-debug_ts` line such as
-/// `[aist#0:1/pcm_s16le @ 0x…] [info] demuxer+ffmpeg -> ist_index:0:1 type:audio pkt_pts:1024
-/// pkt_pts_time:0.0213333 …`. That stage comes after ffmpeg has moved the input to start at zero,
-/// which makes it the `t` the gate's expression sees.
-fn parse_debug_ts(line: &str) -> Option<(usize, f64)> {
+/// Stream and timestamp reported by `-debug_ts`. Demuxer packets are observed after ffmpeg has
+/// moved the input to start at zero, which makes that the `t` the gate's expression sees. A
+/// filter-source screen capture has no demuxer packet, so its video filter output is used instead.
+fn parse_debug_ts(line: &str, filter_source_clock: bool) -> Option<(usize, f64)> {
     fn field<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
         rest.split_whitespace().find_map(|w| w.strip_prefix(name))
     }
-    let rest = &line[line.find("demuxer+ffmpeg -> ")?..];
-    let stream = match field(rest, "type:")? {
-        "video" => 0,
-        "audio" => 1,
-        _ => return None,
-    };
-    let pts: f64 = field(rest, "pkt_pts_time:")?.parse().ok()?;
-    pts.is_finite().then_some((stream, pts))
+    if let Some(start) = line.find("demuxer+ffmpeg -> ") {
+        let rest = &line[start..];
+        let stream = match field(rest, "type:")? {
+            "video" => 0,
+            "audio" => 1,
+            _ => return None,
+        };
+        let pts: f64 = field(rest, "pkt_pts_time:")?.parse().ok()?;
+        return pts.is_finite().then_some((stream, pts));
+    }
+
+    // ddagrab is a filter source, so there is no screen demuxer packet to read. Its output
+    // timestamps are still reported by -debug_ts; only use them for that source, since a
+    // regular recording's filter output has already had pauses removed from its timestamps.
+    if filter_source_clock {
+        let start = line.find("filter -> ")?;
+        let pts: f64 = field(&line[start..], "pts_time:")?.parse().ok()?;
+        return pts.is_finite().then_some((0, pts));
+    }
+    None
 }
 
-/// Read ffmpeg's stderr for the life of the recording: packet timestamps feed `clock`, and
+/// Read ffmpeg's stderr for the life of the recording: timestamps feed `clock`, and
 /// warnings and errors go to the log a failed recording reports from.
 ///
 /// Everything else is dropped. `-debug_ts` alone is several hundred lines a second — hundreds of
 /// megabytes an hour on disk — and it would bury the one line that explains a failure.
-fn watch_stderr(stderr: ChildStderr, clock: Arc<InputClock>, log: PathBuf) {
+fn watch_stderr(
+    stderr: ChildStderr,
+    clock: Arc<InputClock>,
+    log: PathBuf,
+    filter_source_clock: bool,
+) {
     std::thread::spawn(move || {
         let mut log = std::fs::File::create(log).ok();
         for line in BufReader::new(stderr).split(b'\n') {
             let Ok(bytes) = line else { break };
             let line = String::from_utf8_lossy(&bytes);
-            if let Some((stream, pts)) = parse_debug_ts(&line) {
+            if let Some((stream, pts)) = parse_debug_ts(&line, filter_source_clock) {
                 clock.observe(stream, pts);
             } else if ["[warning]", "[error]", "[fatal]", "[panic]"]
                 .iter()
@@ -819,6 +895,7 @@ fn spawn_recorder(
     out: &Path,
     log: PathBuf,
     clock: Arc<InputClock>,
+    filter_source_clock: bool,
 ) -> Result<(Child, ChildStdin), String> {
     let mut child = ffmpeg()
         .args(args)
@@ -830,7 +907,7 @@ fn spawn_recorder(
         .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
     let stdin = child.stdin.take().ok_or_else(|| "ffmpeg started without a stdin".to_string())?;
     if let Some(stderr) = child.stderr.take() {
-        watch_stderr(stderr, clock, log);
+        watch_stderr(stderr, clock, log, filter_source_clock);
     }
     Ok((child, stdin))
 }
@@ -1396,7 +1473,7 @@ pub async fn start_recording(
                 arg!("-f", "avfoundation", "-framerate", cam_fps);
                 arg!("-video_size", format!("{cam_w}x{cam_h}"), "-pixel_format", "nv12");
                 arg!("-i", format!("{}:none", cam.device));
-                arg!("-filter_complex", camera_graph(&filters, 1, cam, frame_h));
+                arg!("-filter_complex", camera_graph("[0:v]", &filters, 1, cam, frame_h));
                 arg!("-map", "[v]");
                 if has_audio {
                     arg!("-map", "0:a");
@@ -1410,15 +1487,31 @@ pub async fn start_recording(
     }
 
     #[cfg(target_os = "windows")]
+    let dda = screen_source(fps, cursor, region);
+    #[cfg(target_os = "windows")]
+    let filter_source_clock = dda.is_some();
+    #[cfg(not(target_os = "windows"))]
+    let filter_source_clock = false;
+
+    #[cfg(target_os = "windows")]
     {
-        arg!("-f", "gdigrab");
-        arg!("-framerate", fps);
-        arg!("-draw_mouse", if cursor { "1" } else { "0" });
-        if let Some([x, y, w, h]) = region {
-            arg!("-offset_x", x, "-offset_y", y);
-            arg!("-video_size", format!("{w}x{h}"));
+        // ddagrab is a source filter rather than a demuxer, so when it is used there is no screen
+        // input at all and the dshow one — if any — becomes input 0 instead of 1.
+        match &dda {
+            Some(_) => {
+                arg!("-init_hw_device", "d3d11va");
+            }
+            None => {
+                arg!("-f", "gdigrab");
+                arg!("-framerate", fps);
+                arg!("-draw_mouse", if cursor { "1" } else { "0" });
+                if let Some([x, y, w, h]) = region {
+                    arg!("-offset_x", x, "-offset_y", y);
+                    arg!("-video_size", format!("{w}x{h}"));
+                }
+                arg!("-i", "desktop");
+            }
         }
-        arg!("-i", "desktop");
         let audio_spec = opts
             .audio_device
             .as_ref()
@@ -1426,7 +1519,7 @@ pub async fn start_recording(
             .map(|a| format!("audio={a}"));
         match (&camera, &audio_spec) {
             // Camera and microphone come through one dshow input so they share a timeline and the
-            // voice stays with the face. The screen, from gdigrab, is timed on its own as before.
+            // voice stays with the face. The screen is timed on its own as before.
             (Some(cam), Some(a)) => {
                 arg!("-f", "dshow", "-rtbufsize", "256M", "-i", format!("video={}:{a}", cam.device));
             }
@@ -1438,22 +1531,36 @@ pub async fn start_recording(
             }
             (None, None) => {}
         }
-        // gdigrab already cropped via -offset_x/-video_size, so only the downscale is left.
+        // Both grabbers crop as they capture, so only the downscale is left for the filters.
         let mut filters: Vec<String> = Vec::new();
         if let Some(th) = target_h {
             filters.push(scale_filter(th));
         }
+        let dshow_idx = if dda.is_some() { 0 } else { 1 };
+        let source = dda.clone().unwrap_or_else(|| "[0:v]".to_string());
         match &camera {
             Some(cam) => {
-                arg!("-filter_complex", camera_graph(&filters, 1, cam, frame_h));
+                arg!("-filter_complex", camera_graph(&source, &filters, dshow_idx, cam, frame_h));
                 arg!("-map", "[v]");
                 if has_audio {
-                    arg!("-map", "1:a");
+                    arg!("-map", format!("{dshow_idx}:a"));
                 }
             }
             None => {
                 filters.push(VIDEO_GATE.to_string());
-                arg!("-vf", filters.join(","));
+                match &dda {
+                    // No input stream to attach -vf to: the picture is made by the graph itself.
+                    Some(src) => {
+                        arg!("-filter_complex", format!("{src}{}[v]", filters.join(",")));
+                        arg!("-map", "[v]");
+                        if has_audio {
+                            arg!("-map", "0:a");
+                        }
+                    }
+                    None => {
+                        arg!("-vf", filters.join(","));
+                    }
+                }
             }
         }
     }
@@ -1510,8 +1617,13 @@ pub async fn start_recording(
     }
 
     let clock = Arc::new(InputClock::new());
-    let (child, stdin) =
-        spawn_recorder(&args, &out_path, dir.join("last-record.log"), clock.clone())?;
+    let (child, stdin) = spawn_recorder(
+        &args,
+        &out_path,
+        dir.join("last-record.log"),
+        clock.clone(),
+        filter_source_clock,
+    )?;
 
     // Cursor-follow needs to know where video pixel (0,0) is on the desktop. Without that the
     // samples cannot be placed in the frame, so the option is simply not honoured rather than
@@ -2060,12 +2172,12 @@ mod tests {
         assert!(circle.border % 2 == 0 && circle.margin % 2 == 0, "{circle:?}");
         assert_eq!(camera_layout(&cam("tl", "rounded"), 1080).w, 360);
 
-        let br = camera_graph(&[], 1, &cam("br", "circle"), 1080);
+        let br = camera_graph("[0:v]", &[], 1, &cam("br", "circle"), 1080);
         assert!(br.starts_with("[0:v]null[screen];[1:v]"), "{br}");
         assert!(br.contains("overlay=x=W-w-") && br.contains(":y=H-h-"), "{br}");
         assert!(br.ends_with(&format!("{VIDEO_GATE}[v]")), "{br}");
 
-        let tl = camera_graph(&["crop=100:100:0:0".into()], 1, &cam("tl", "rounded"), 1080);
+        let tl = camera_graph("[0:v]", &["crop=100:100:0:0".into()], 1, &cam("tl", "rounded"), 1080);
         assert!(tl.starts_with("[0:v]crop=100:100:0:0[screen]"), "{tl}");
         assert!(!tl.contains("W-w-") && !tl.contains("H-h-"), "{tl}");
     }
@@ -2084,11 +2196,31 @@ mod tests {
         let line = "[aist#0:1/pcm_s16le @ 0xb44c08300] [info] demuxer+ffmpeg -> ist_index:0:1 \
                     type:audio pkt_pts:1024 pkt_pts_time:0.0213333 pkt_dts:1024 \
                     pkt_dts_time:0.0213333 duration:1024 duration_time:0.0213333 off:0 off_time:0";
-        assert_eq!(parse_debug_ts(line), Some((1, 0.0213333)));
+        assert_eq!(parse_debug_ts(line, false), Some((1, 0.0213333)));
         // The same packet a stage earlier, before the input was moved to start at zero.
-        assert_eq!(parse_debug_ts(&line.replace("demuxer+ffmpeg", "demuxer+tsfixup")), None);
-        assert_eq!(parse_debug_ts(&line.replace("0.0213333", "NOPTS")), None);
-        assert_eq!(parse_debug_ts("[error] Error opening output file"), None);
+        assert_eq!(
+            parse_debug_ts(&line.replace("demuxer+ffmpeg", "demuxer+tsfixup"), false),
+            None
+        );
+        assert_eq!(
+            parse_debug_ts(&line.replace("0.0213333", "NOPTS"), false),
+            None
+        );
+        assert_eq!(
+            parse_debug_ts("[error] Error opening output file", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_filter_source_debug_ts_line_gives_its_video_time() {
+        let line = "[fc#0 @ 0x1] [info] filter -> pts:7 pts_time:1.4 exact:7.000000 time_base:1/5";
+        assert_eq!(parse_debug_ts(line, true), Some((0, 1.4)));
+        assert_eq!(parse_debug_ts(line, false), None);
+        assert_eq!(
+            parse_debug_ts(&line.replace("1.4", "NOPTS"), true),
+            None
+        );
     }
 
     #[test]
@@ -2135,4 +2267,3 @@ mod tests {
         assert_eq!(f.matches("between(it,").count(), 6, "2 per expression, 3 expressions");
     }
 }
-
