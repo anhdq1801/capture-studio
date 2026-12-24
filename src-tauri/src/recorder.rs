@@ -822,6 +822,13 @@ impl InputClock {
     fn first(&self) -> Option<f64> {
         self.readings.lock().ok()?.first
     }
+
+    fn has_video(&self) -> bool {
+        self.readings
+            .lock()
+            .map(|readings| readings.lag[0].is_some())
+            .unwrap_or(false)
+    }
 }
 
 /// Input time `t` as a position in the finished file, which starts at `first` and has every cut
@@ -869,7 +876,7 @@ fn watch_stderr(
     clock: Arc<InputClock>,
     log: PathBuf,
     filter_source_clock: bool,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut log = std::fs::File::create(log).ok();
         for line in BufReader::new(stderr).split(b'\n') {
@@ -886,7 +893,7 @@ fn watch_stderr(
                 }
             }
         }
-    });
+    })
 }
 
 /// Start the ffmpeg that writes the whole recording, with stdin kept for `q` and for pausing.
@@ -896,7 +903,7 @@ fn spawn_recorder(
     log: PathBuf,
     clock: Arc<InputClock>,
     filter_source_clock: bool,
-) -> Result<(Child, ChildStdin), String> {
+) -> Result<(Child, ChildStdin, std::thread::JoinHandle<()>), String> {
     let mut child = ffmpeg()
         .args(args)
         .arg(out)
@@ -906,10 +913,33 @@ fn spawn_recorder(
         .spawn()
         .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
     let stdin = child.stdin.take().ok_or_else(|| "ffmpeg started without a stdin".to_string())?;
-    if let Some(stderr) = child.stderr.take() {
-        watch_stderr(stderr, clock, log, filter_source_clock);
+    let watcher = child
+        .stderr
+        .take()
+        .map(|stderr| watch_stderr(stderr, clock, log, filter_source_clock))
+        .ok_or_else(|| "ffmpeg started without stderr".to_string())?;
+    Ok((child, stdin, watcher))
+}
+
+async fn wait_for_first_frame(child: &mut Child, clock: &InputClock) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if clock.has_video() {
+            return Ok(());
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("Could not check ffmpeg startup: {e}"))?
+        {
+            return Err(format!(
+                "ffmpeg exited before capturing a frame (exit {status})"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for ffmpeg to capture the first frame".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok((child, stdin))
 }
 
 impl RecordingSession {
@@ -1617,13 +1647,27 @@ pub async fn start_recording(
     }
 
     let clock = Arc::new(InputClock::new());
-    let (child, stdin) = spawn_recorder(
+    let (mut child, stdin, stderr_watcher) = spawn_recorder(
         &args,
         &out_path,
         dir.join("last-record.log"),
         clock.clone(),
         filter_source_clock,
     )?;
+    if let Err(start_error) = wait_for_first_frame(&mut child, &clock).await {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(stdin);
+        let _ = stderr_watcher.join();
+        let log = std::fs::read_to_string(dir.join("last-record.log")).unwrap_or_default();
+        let detail = log.lines().rev().find(|line| !line.trim().is_empty());
+        let _ = std::fs::remove_file(&out_path);
+        return Err(match detail {
+            Some(line) => format!("{start_error}. {line}"),
+            None => start_error,
+        });
+    }
+    drop(stderr_watcher);
 
     // Cursor-follow needs to know where video pixel (0,0) is on the desktop. Without that the
     // samples cannot be placed in the frame, so the option is simply not honoured rather than
