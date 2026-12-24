@@ -646,57 +646,6 @@ fn probe_duration(path: &Path) -> Option<f64> {
 // instant the capture has not reached yet: `InputClock` says where it is, `command_lead` how far
 // ahead to aim.
 
-/// The screen source for a Windows recording, as the head of a filter chain.
-///
-/// gdigrab goes through GDI and cannot keep up with a large display: measured on a 2880x1800
-/// laptop it managed 20 fps of the 30 asked for, and 15 with a camera and microphone alongside —
-/// recordings came out as slideshows. ddagrab is the Desktop Duplication API, which is what
-/// Windows itself offers for this, and reached 29 fps on the same machine under the same load.
-///
-/// Only when the desktop is a single display. gdigrab's `-i desktop` hands over every monitor as
-/// one picture; ddagrab hands over one output, and the offsets a region carries are the virtual
-/// desktop's, not that output's. Rather than guess at the mapping, a second monitor keeps the old
-/// path, which is slow but right.
-#[cfg(target_os = "windows")]
-fn screen_source(fps: u32, cursor: bool, region: Option<[i32; 4]>) -> Option<String> {
-    if !ddagrab_works() || xcap::Monitor::all().map(|m| m.len()).unwrap_or(0) != 1 {
-        return None;
-    }
-    let mut src = format!(
-        "ddagrab=framerate={fps}:draw_mouse={}",
-        if cursor { 1 } else { 0 }
-    );
-    if let Some([x, y, w, h]) = region {
-        src.push_str(&format!(":video_size={w}x{h}:offset_x={x}:offset_y={y}"));
-    }
-    // The frames arrive on the GPU; everything downstream is a CPU filter.
-    src.push_str(",hwdownload,format=bgra,");
-    Some(src)
-}
-
-/// Whether this machine can capture through the Desktop Duplication API at all.
-///
-/// It needs D3D11, which a remote desktop session or a machine with no usable adapter may not
-/// give, and asking costs a process — so it is asked once. One frame to null is enough: a
-/// failure to open the device shows up there just as it would in a recording.
-#[cfg(target_os = "windows")]
-fn ddagrab_works() -> bool {
-    static WORKS: OnceLock<bool> = OnceLock::new();
-    *WORKS.get_or_init(|| {
-        ffmpeg()
-            .args(["-hide_banner", "-loglevel", "error"])
-            .args(["-init_hw_device", "d3d11va"])
-            .args(["-filter_complex", "ddagrab=framerate=5,hwdownload,format=bgra"])
-            .args(["-frames:v", "1", "-f", "null", "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
-}
-
 /// Ends the video chain. ffmpeg names these filters `metadata@gate` and `setpts@shift` — the type
 /// is part of the name — and a command has to use the whole thing.
 const VIDEO_GATE: &str =
@@ -1516,8 +1465,11 @@ pub async fn start_recording(
         }
     }
 
+    // Desktop Duplication can deliver a black or stalled video when its D3D device is
+    // combined with DirectShow camera/audio inputs. GDI is slower but is the reliable
+    // fallback on this Windows build, including for microphone-only recordings.
     #[cfg(target_os = "windows")]
-    let dda = screen_source(fps, cursor, region);
+    let dda: Option<String> = None;
     #[cfg(target_os = "windows")]
     let filter_source_clock = dda.is_some();
     #[cfg(not(target_os = "windows"))]
@@ -1557,7 +1509,7 @@ pub async fn start_recording(
                 arg!("-f", "dshow", "-rtbufsize", "256M", "-i", format!("video={}", cam.device));
             }
             (None, Some(a)) => {
-                arg!("-f", "dshow", "-i", a);
+                arg!("-f", "dshow", "-rtbufsize", "256M", "-thread_queue_size", "512", "-i", a);
             }
             (None, None) => {}
         }
